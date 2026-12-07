@@ -1,0 +1,453 @@
+\documentclass{article}
+
+
+% Numbered citations ([1], [2], ...) to match the numbered reference list.
+\PassOptionsToPackage{numbers, compress}{natbib}
+
+% to compile a preprint version, e.g., for submission to arXiv, add add the
+% [preprint] option:
+\usepackage[preprint]{neurips_2024}
+
+
+\usepackage[utf8]{inputenc} % allow utf-8 input
+\usepackage[T1]{fontenc}    % use 8-bit T1 fonts
+\usepackage{hyperref}       % hyperlinks
+\usepackage{url}            % simple URL typesetting
+\usepackage{booktabs}       % professional-quality tables
+\usepackage{amsfonts}       % blackboard math symbols
+\usepackage{nicefrac}       % compact symbols for 1/2, etc.
+\usepackage{microtype}      % microtypography
+\usepackage{xcolor}         % colors
+
+% Additional packages used by this report
+\usepackage{graphicx}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{amsmath}
+\usepackage{float}
+\usepackage{placeins}
+\usepackage[most]{tcolorbox}
+\usepackage{xurl}
+\hypersetup{hidelinks} % no coloured boxes around links
+
+\graphicspath{{figures/}}
+\renewcommand{\topfraction}{0.9}
+\renewcommand{\bottomfraction}{0.8}
+\renewcommand{\textfraction}{0.07}
+\renewcommand{\floatpagefraction}{0.85}
+\setcounter{totalnumber}{4}
+
+% Visible placeholder for anything that still has to be filled in.
+\newcommand{\todo}[1]{\textcolor{red}{\textbf{[TODO: #1]}}}
+
+% Quiet box for prompts and data samples: light tint, thin rule on the left,
+% small-caps label.
+\newtcolorbox{promptbox}[1]{enhanced, breakable, sharp corners, frame hidden,
+  colback=gray!5, borderline west={1.2pt}{0pt}{gray!50},
+  left=8pt, right=6pt, top=5pt, bottom=5pt, before skip=6pt, after skip=8pt,
+  fontupper=\small,
+  before upper={{\footnotesize\scshape\color{gray!80!black}#1}\par\vspace{3pt}}}
+
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+
+\title{Finetuning Mistral-7B-Instruct on \textit{Warframe} Lore\\
+       with LoRA and 4-bit Quantization}
+
+
+% The \author macro works with any number of authors. Separate authors with
+% \And (LaTeX chooses the line breaks) or \AND (forces a line break).
+\author{%
+  \todo{Group member names} \\
+  ESE 577 Final Project, Fall 2026 \\
+  % \And
+  % Coauthor \\
+  % Affiliation \\
+  % \texttt{email} \\
+}
+
+
+\begin{document}
+
+
+\maketitle
+
+
+\begin{abstract}
+In this report we present the implementation of a finetuning pipeline for the Mistral-7B-Instruct model on niche game lore. We utilized Claude Opus 5.5 to generate 302 question-answer pairs, which were split into 211 training pairs, 45 test pairs, and 46 validation questions, which were later converted to multiple-choice format. We finetuned the model with LoRA ($d'=8$) on a 4-bit quantized base model and ran five experiments, each changing one hyperparameter. Prior to fine-tuning, the model answered most lore questions incorrectly in human evaluation and achieved 56.5\% on numerical evaluation. After fine-tuning, the validation accuracy peaked at 71.7\%, and the reloaded best LoRA adapter reached 73.9\%. In every experiment, validation accuracy peaked at epoch 2 while training loss kept decreasing, which suggests overfitting. Furthermore, human evaluation showed that the finetuned model places its answers in the context of the game, but its answers are largely incorrect.
+\end{abstract}
+
+
+\section{Introduction}
+
+Foundational large language models are trained on massive curated datasets spanning trillions of tokens (e.g., FineWeb and Essential-Web). Their massive world knowledge allows LLMs to generalize to multiple different domains and tasks. However, depending on the intended use, it might be better to utilize a specialized model for a given task. Training an LLM from scratch is an expensive goal, which makes it implausible to train a new model for each unique domain or task. Additionally, a new model trained only on specialized data forfeits the benefit of generalization afforded by massive, domain-encompassing pretraining datasets. To address these points, a technique known as fine-tuning can be employed to align a pretrained model to a specific task or domain. Finetuning allows a pretrained model to further improve its performance in an area that its initial training did not focus on.
+
+% ===============================================================
+\section{Methods}
+
+\subsection{Domain selection}
+
+Due to how encompassing the datasets used for pretraining LLMs are, we have to be particular in the choice of fine-tuning domain. More specifically, we have to choose a domain of which the model has little to no knowledge. For our experiment we select our target domain to be the game \textit{Warframe}, which was released 13 years ago. Although our target model, Mistral-7B, has some knowledge about the game (before 2023), it fails to produce correct results when interrogated about more recent in-game lore.
+
+\subsection{Dataset generation}
+
+To curate our dataset we utilize Claude Opus 5.5 (Medium). We provide it with the
+following prompt:
+
+\begin{promptbox}{Dataset generation prompt}
+Can you write question/answer pairs for training a chatbot about the lore of the
+video game WARFRAME. You're allowed to use the Warframe Wiki in order to acquire
+excerpts.
+\begin{itemize}\setlength\itemsep{0pt}\setlength\topsep{2pt}
+  \item Every answer must be fully supported by its own excerpt. Do not add
+        outside knowledge.
+  \item Questions must stand alone: name the subject explicitly (e.g.\ ``Who
+        created Excalibur?''). Never write ``this page'', ``the excerpt'', or
+        ``he''/``it'' without a name.
+  \item Vary the questions: who/what/why/how, relationships between characters,
+        events, motivations.
+  \item Answers: 1--4 complete sentences, natural and explanatory, as a
+        knowledgeable fan would say it. Don't mention ``the wiki'' or ``the
+        excerpt''.
+  \item If an excerpt marks something as speculation or unconfirmed, say so in
+        the answer.
+  \item Skip game mechanics, stats, prices, drop chances and patch notes; focus
+        on story and world.
+\end{itemize}
+Reply with JSON object in this exact shape, with no other text:
+\texttt{\{"pairs": [\{"question": "...", "answer": "..."\}]\}}\\
+300 pairs seems like a plausible start. Thank you!!
+\end{promptbox}
+
+\noindent A sample of the generated question--answer pairs:
+
+\begin{promptbox}{Sample training pairs}
+\textbf{Q:} How was the Corpus city of Corposium founded?\\
+\textbf{A:} After his father died from farm labor, Parvos Granum had the family
+farmstead and fields torn down over his brother Cladius's protests. He built the
+city of Corposium in their place, founding the Corpus.
+
+\medskip
+\textbf{Q:} Is Nef Anyo the son of Parvos Granum?\\
+\textbf{A:} Nef Anyo claims to be Parvos Granum's genetic heir, but this is
+unconfirmed. Parvos does not deny that Nef is his son, but he despises Nef's
+slothful methods and admits he used Nef to lure the Tenno into the Granum Void.
+\end{promptbox}
+
+After acquiring our dataset (302 question-answer pairs), we further processed it into train, test, and validation splits using a 70/15/15\% split, respectively, giving 211 training pairs, 45 test pairs, and 46 validation pairs. Finally, we used the following prompt to convert our validation split into a multiple-choice question (MCQ) format, using the same Claude model stated earlier. Each MCQ has four options (A--D), a correct letter, and a short explanation; the explanation is not shown to the model.
+
+\begin{promptbox}{MCQ conversion prompt}
+Could you convert the validation data into an MCQ format.
+\end{promptbox}
+
+\begin{promptbox}{Sample validation MCQ}
+\textbf{Q:} Where does Excalibur Umbra's Skiajati nikana come from?\\[2pt]
+A.\ It was recovered from a Dax armory on Lua.\\
+B.\ Teshin gave it to Umbra as a gift.\\
+C.\ It was `grafted' from Umbra's own flesh.\\
+D.\ It was forged by Hunhow from his own remains.\\[2pt]
+\textbf{Answer:} C
+\end{promptbox}
+
+\subsection{Hyperparameters and Evaluation}
+
+Picking hyperparameters is tricky since there is a huge search space to explore. Given the limit of our computational resources (Google Colab), we decided to be moderate and settled on a rank of $d'=8$ for our LoRA (recommended by Hugging Face). Furthermore, we validated the model in a multiple-choice question (MCQ) format. We utilize this format, as it is easier to judge objectively whether the model is correct or not, since it only has to select an answer from a list of A, B, C, and D. It also reduces the burden human reviewers would face if the model were validated in an open-ended format, since that would require sifting through its answers to evaluate them for correctness. The downside to this method, however, is that we cannot rule out the possibility that the model might simply be guessing its answers rather than drawing on knowledge acquired during training, if it acquired any at all. To address this issue, we perform human evaluation before and after training using 16 prompts: 8 held-out prompts and 8 non-held-out prompts. ``Held out'' refers to whether the given data occurred in the training or validation set. The non-held-out prompts contain topics that are partly covered in the training set. This allows us to check whether the model has truly learned from the data after being trained on it. The 8 held-out prompts are taken from the test split. Additionally, we use a simple formula for determining validation accuracy. It is the number of correct MCQ responses divided by the total number of MCQ questions.
+
+\subsection{Training}
+Our default training setup was the following: epochs = 10, lr = $1\times10^{-4}$, \texttt{batch\_size} = 4. Epoch 0 serves as the validation accuracy prior to any training. Furthermore, we use the \texttt{set\_seed} function from the transformers library, and we set a seed of 42 in order to make our results reproducible.
+
+% ===============================================================
+\section{Results}
+Below we summarize the results of our experiments. We ran five experiments; in each, we perturbed one hyperparameter to see how perturbation affected overall model performance. This search was motivated by the disparity between our training loss and our validation accuracy in the first experiment. During training we save the version of the model that has the best validation accuracy, and we use that version of the model when testing.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Summary of experiments. All runs start from the same base model
+(baseline validation accuracy 56.5\%, 26/46). ``Reloaded best adapter'' is the
+validation accuracy measured when the saved best adapter is loaded again for
+post-training evaluation.}
+\label{tab:summary}
+\begin{tabular}{c l c c c c c c}
+\toprule
+Exp. & Change vs.\ Exp.~1 & Baseline & \shortstack{Best\\val.\ acc.} & \shortstack{Best\\epoch} &
+\shortstack{Final\\val.\ acc.} & \shortstack{Reloaded\\best adapter} & \shortstack{Final\\train loss} \\
+\midrule
+1 & None & 56.5\% & 69.6\% (32/46) & 2 & 54.3\% & 69.6\% & 0.063 \\
+2 & \texttt{lora\_dropout}=0.1 & 56.5\% & 69.6\% (32/46) & 2 & 50.0\% & 73.9\% & 0.065 \\
+3 & 20 epochs & 56.5\% & 69.6\% (32/46) & 2 & 58.7\% & 69.6\% & 0.021 \\
+4 & 2 epochs & 56.5\% & 69.6\% (32/46) & 2 & 69.6\% & 69.6\% & 1.986 \\
+5 & Cosine LR schedule & 56.5\% & 71.7\% (33/46) & 2 & 56.5\% & 69.6\% & 0.086 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\centering
+\scriptsize\setlength{\tabcolsep}{4.5pt}\renewcommand{\arraystretch}{0.95}
+\caption{Validation accuracy (Acc.) and average training loss (Loss) per epoch.}
+\label{tab:epochs}
+\begin{tabular}{c cc cc cc cc cc}
+\toprule
+ & \multicolumn{2}{c}{Exp.~1} & \multicolumn{2}{c}{Exp.~2}
+ & \multicolumn{2}{c}{Exp.~3} & \multicolumn{2}{c}{Exp.~4}
+ & \multicolumn{2}{c}{Exp.~5} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}\cmidrule(lr){8-9}\cmidrule(lr){10-11}
+Epoch & Acc. & Loss & Acc. & Loss & Acc. & Loss & Acc. & Loss & Acc. & Loss \\
+\midrule
+0 & 0.565 & -- & 0.565 & -- & 0.565 & -- & 0.565 & -- & 0.565 & -- \\
+1 & 0.652 & 2.443 & 0.674 & 2.445 & 0.652 & 2.443 & 0.652 & 2.443 & 0.674 & 2.938 \\
+2 & 0.696 & 1.986 & 0.696 & 1.988 & 0.696 & 1.986 & 0.696 & 1.986 & 0.717 & 2.119 \\
+3 & 0.609 & 1.662 & 0.652 & 1.667 & 0.609 & 1.662 &  &  & 0.696 & 1.812 \\
+4 & 0.478 & 1.272 & 0.587 & 1.285 & 0.478 & 1.272 &  &  & 0.587 & 1.465 \\
+5 & 0.435 & 0.872 & 0.435 & 0.886 & 0.435 & 0.872 &  &  & 0.478 & 1.080 \\
+6 & 0.522 & 0.575 & 0.565 & 0.560 & 0.522 & 0.575 &  &  & 0.587 & 0.725 \\
+7 & 0.478 & 0.313 & 0.543 & 0.322 & 0.478 & 0.313 &  &  & 0.522 & 0.414 \\
+8 & 0.522 & 0.153 & 0.565 & 0.188 & 0.522 & 0.153 &  &  & 0.522 & 0.207 \\
+9 & 0.587 & 0.086 & 0.543 & 0.107 & 0.587 & 0.086 &  &  & 0.565 & 0.111 \\
+10 & 0.543 & 0.063 & 0.500 & 0.065 & 0.543 & 0.063 &  &  & 0.565 & 0.086 \\
+\bottomrule
+\end{tabular}
+\par\smallskip
+\begin{tabular}{lcccccccccc}
+\toprule
+Exp.~3 epoch & 11 & 12 & 13 & 14 & 15 & 16 & 17 & 18 & 19 & 20 \\
+\midrule
+Acc. & 0.565 & 0.522 & 0.587 & 0.565 & 0.587 & 0.587 & 0.587 & 0.543 & 0.609 & 0.587 \\
+Loss & 0.049 & 0.034 & 0.020 & 0.019 & 0.016 & 0.015 & 0.023 & 0.020 & 0.022 & 0.021 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% Keep Tables 1 and 2 above the Experiments subsection.
+\FloatBarrier
+
+% ---------------------------------------------------------------
+\subsection{Experiments}
+
+\begin{figure}[H]
+\centering
+\begin{minipage}{0.44\textwidth}\centering
+\includegraphics[width=\linewidth]{plots_exp1.png}\\[-2pt]
+\small (a) Experiment 1
+\end{minipage}\hspace{0.04\textwidth}
+\begin{minipage}{0.44\textwidth}\centering
+\includegraphics[width=\linewidth]{plots_exp2.png}\\[-2pt]
+\small (b) Experiment 2 (\texttt{lora\_dropout}$\,=0.1$)
+\end{minipage}\\[6pt]
+\begin{minipage}{0.44\textwidth}\centering
+\includegraphics[width=\linewidth]{plots_exp3.png}\\[-2pt]
+\small (c) Experiment 3 (20 epochs)
+\end{minipage}\hspace{0.04\textwidth}
+\begin{minipage}{0.44\textwidth}\centering
+\includegraphics[width=\linewidth]{plots_exp4.png}\\[-2pt]
+\small (d) Experiment 4 (2 epochs)
+\end{minipage}\\[6pt]
+\begin{minipage}{0.44\textwidth}\centering
+\includegraphics[width=\linewidth]{plots_exp5.png}\\[-2pt]
+\small (e) Experiment 5 (cosine LR schedule with warmup)
+\end{minipage}
+\caption{Training loss and validation accuracy for Experiments 1--5.}
+\label{fig:curves}
+\end{figure}
+
+\subsubsection*{Experiment 1}
+
+In the first experiment the model was trained using default hyperparameter values. The training loss for this experiment decreased rapidly; however, its validation accuracy did not follow a similar pattern, leading us to believe that the model may have been overfitting the data. The validation accuracy peaks at epoch 2 (0.696), falls to 0.435 by epoch 5, fluctuates between 0.478 and 0.587 over epochs 6--9, and ends at 0.543 at epoch 10.
+
+\subsubsection*{Experiment 2}
+
+In order to combat the overfitting from Experiment 1, we ran Experiment 2, but we raised the \texttt{lora\_dropout} parameter from 0.05 to 0.1. This was not entirely successful, as we notice the same trend from Experiment 1, in which the validation accuracy peaks at epoch 2 but then proceeds on a downward trajectory afterward. The best validation accuracy during training was 0.696 at epoch 2, and the final epoch reached 0.500. When the saved best adapter was reloaded for post-training evaluation, it scored 0.739.
+
+\subsubsection*{Experiment 3}
+
+In Experiment 3 we restore the hyperparameters to default and instead train the model for 20 epochs. We notice that validation accuracy changes sporadically; however, for the duration of the run, its overall trajectory was upward, though we would require more epochs to determine if it maintained that trajectory past epoch 20. Epochs 1--10 reproduce Experiment~1 exactly. Over epochs 11--20 the validation accuracy ranges from 0.522 to 0.609, ending at 0.587. The best validation accuracy remains 0.696 at epoch 2.
+
+\subsubsection*{Experiment 4}
+
+We noticed a consistent trend in our previous The model's validation accuracy peaked at epoch 2 consistently. So for this experiment we purposely trained the model for 2 epochs while leaving other parameters the same as Experiment 1. Both epochs reproduce Experiment 1; 0.652 after epoch 1 and 0.696 after epoch 2.
+
+\subsubsection*{Experiment 5}
+
+For this experiment we explored the use of LR schedulers as a means of tuning the learning rate. At the end of our 10-epoch training run, we see the same familiar pattern, the peak at epoch 2 in our validation accuracy; however, by epoch 10, the model's validation accuracy converges to its baseline accuracy. We utilized a cosine learning-rate schedule with a peak learning rate of $1\times10^{-4}$ and linear warmup over the first 10\% of training steps (53 of 530 steps). We keep all other parameters the same as Experiment 1. The best validation accuracy during training was 0.717 (33/46) at epoch 2, and the final epoch reached 0.565. The reloaded best adapter scored 0.696.
+% ---------------------------------------------------------------
+\subsection{Human Evaluation}
+
+We perform human evaluation before and after training the model, on non-held-out prompts and on prompts from the held-out test set. Below we present a selection of the model's answers together with the reference answers.
+
+\begin{table}[H]
+\centering
+\scriptsize\setlength{\tabcolsep}{3.5pt}\renewcommand{\arraystretch}{0.92}
+\caption{Human evaluation before training (base model). Long answers are
+shortened; ``[\ldots]'' marks omitted text. Reference answers for the
+non-held-out prompts are taken from the closest question in the training set
+(question shown in parentheses); reference answers for the held-out prompts are
+taken from the test set. The base model's answers are identical in all five
+experiments.}
+\label{tab:human-pre}
+\begin{tabularx}{\textwidth}{p{2.6cm} Y Y}
+\toprule
+Prompt & Model answer (before training) & Reference answer \\
+\midrule
+\multicolumn{3}{l}{\textit{Non-held-out prompts}}\\
+Who is the Lotus in Warframe? &
+``A Lotus is not a specific character but rather a mysterious entity who serves
+as the player's guide and mentor [\ldots] it is hinted that she was once a member
+of the Orokin.'' &
+(\textit{Who was the Lotus before she became the Tenno's guide?}) The Lotus was
+originally a Sentient named Natah. After the Old War she refused to destroy the
+Tenno. Instead she became a mother to them and hid them away in the `second
+dream', which meant betraying her father, Hunhow. \\
+\addlinespace
+Who is Albrecht Entrati in Warframe? &
+``A member of the Entrati Syndicate family, one of the four major Syndicates in
+the game [\ldots] known for their involvement in the black market.'' &
+(\textit{Who is Albrecht Entrati?}) Albrecht Entrati was the Orokin scientist who
+first accessed the Void and showed the Orokin its potential. He headed the
+Entrati family, was the father of Euleria Entrati, and had a kavat named
+Kalymos. \\
+\addlinespace
+Who are the Sentients in Warframe? &
+``A group of artificial intelligence entities that were created by the Orokin
+[\ldots] Some notable examples of Sentient enemies include the Grineer's robotic
+allies called the Corrupted, the Infested, and the Void Beasts.'' &
+(\textit{How did the Orokin create the Sentients?}) Memory imprints from Cephalon
+Simaris show that the Orokin built the Sentients as terraforming machines for the
+Tau System. They became sentient by accident. \\
+\midrule
+\multicolumn{3}{l}{\textit{Held-out prompts}}\\
+Who is Vala Glarios and how is Vala Glarios connected to Parvos Granum? &
+``A fictional character from the Mass Effect video game series developed by
+BioWare.'' [\ldots] &
+Vala Glarios wanted revenge on the Tempestarii, an Old War Railjack that stranded
+her. After she was banished into the Void, Parvos Granum greeted her there. She
+now serves as his right-hand woman and oversees his Sisters. \\
+\addlinespace
+What is the Worm Queen like? &
+``The Worm Queen, also known as Echidna in Greek mythology, is a legendary
+creature'' [\ldots] &
+The Worm Queen is the meeker, more impulsive sister. The Elder Queen abuses her,
+yet she obeys her and sadistically threatens Grineer troops, often promising to
+eat soldiers who fail. \\
+\addlinespace
+What secrets did Excalibur Umbra's memories hold? &
+``In the Warhammer 40,000 universe, Excalibur Umbra is a Daemon weapon'' [\ldots] &
+Umbra's memories contained codes that unlocked Ballas's Vitruvian recordings
+about the Sentient betrayal, the creation of the Warframes and the Tenno. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+As expected, the model prior to training fails to answer some questions correctly but shows enough understanding in order to answer others, albeit not how we would like. For example, when prompted with ``Who is Albrecht Entrati in Warframe?'' it says he is a member of the ``Entrati Syndicate family,'' known for its involvement in the black market, but the preferred answer is that he was the Orokin scientist who first accessed the Void and headed the Entrati family. When prompted with ``What secrets did Excalibur Umbra's memories hold?'' it presents false information as an answer. When we evaluated the model on the validation set, the model achieves a validation accuracy of 0.565.
+
+\begin{table}[H]
+\centering
+\scriptsize\setlength{\tabcolsep}{3.5pt}\renewcommand{\arraystretch}{0.92}
+\caption{Human evaluation after training (best adapter of each experiment).
+Experiments 3 and 4 produced the same answers as Experiment 1.}
+\label{tab:human-post}
+\begin{tabularx}{\textwidth}{p{2.4cm} Y Y Y}
+\toprule
+Prompt & Experiments 1, 3 and 4 & Experiment 2 & Experiment 5 \\
+\midrule
+\multicolumn{4}{l}{\textit{Non-held-out prompts}}\\
+Who is the Lotus in Warframe? &
+The Lotus is a mysterious figure who guides the Tenno. She is said to be an `old friend' of Ballas, and she has a deep connection with the Sentient Apostle. &
+The Lotus is a mysterious figure who guides the Tenno. She is said to be the last of the Orokin, and she communicates with them through the Operator. &
+The Lotus is a mysterious figure who guides Tenno through their missions. She is the only person who can speak to them directly, and she has a deep connection with the Sentients. \\
+\addlinespace
+Who is Albrecht Entrati in Warframe? &
+Albrecht Entrati is the leader of the Infested, a former Tenno who was infected by Margulis's body. He is also the father of Ballas and the grandfather of Natah. &
+Albrecht Entrati is the leader of the Infested, a former Tenno who was infected by Margulis's body. He is also the father of Helminth and the grandfather of Natah. &
+Albrecht Entrati is a member of the Tenno who was captured by the Sentients. He is the father of Margulis, and his daughter's death led him to become a Sentient himself. \\
+\addlinespace
+Who are the Sentients in Warframe? &
+The Sentients are a group of sentient machines that were created by the Orokin. They include Ballas, the Infested and the Stalker. &
+The Sentients are a group of sentient machines that were created by the Orokin. They include Ballas, the Infested and the Stalker. &
+The Sentients are a group of sentient machines that were created by the Orokin. They include Ballas, the Infested, and the Lotus. \\
+\midrule
+\multicolumn{4}{l}{\textit{Held-out prompts}}\\
+Who is Vala Glarios and how is Vala Glarios connected to Parvos Granum? &
+Vala Glarios was a Tenno who became the leader of the Sentient rebellion. She was Parvos Granum's lover, and they had a child together. &
+Vala Glarios is a Tenno who was once the lover of Parvos Granum. She is said to have been `taken' by the Lotus, but this is not confirmed. &
+Vala Glarios was a Tenno who became the leader of the Sentients. She was Parvos Granum's lover, and they had a daughter named Lua. \\
+\addlinespace
+What is the Worm Queen like? &
+The Worm Queen is a giant worm who lives in the Sentient-infested Void. She is said to be `the mother of all Sentients', and she has a deep hatred for the Tenno. &
+The Worm Queen is a giant worm who lives in the Sentient-infested Void. She is said to be `the mother of all things'. &
+The Worm Queen is a giant worm who can turn into a humanoid form. She is said to be `the most dangerous of all the Infested'. \\
+\addlinespace
+What secrets did Excalibur Umbra's memories hold? &
+The memories of the original Excalibur held a secret: Alad V had been working with Ballas. &
+The memories of the original Excalibur were locked away in Umbra. They revealed that Alad V had been a double agent for Ballas, and that Ballas had planned to use the Tenno as a weapon against the Sentients. &
+The memories of the original Excalibur were locked away in Umbra. They revealed that Alad V had been a friend and ally to the Tenno, and that he had been corrupted by the Sentient threat. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+After training, the model performs much better on the non-held-out prompts. However, it provides mostly half-truths rather than a completely correct answer. When asked, ``Who is the Lotus in Warframe?'' it gets the first half right; the Lotus does guide the Tenno, but she is not an Orokin, she is not the only one capable of communicating with the Operator, she isn't an old friend of Ballas, and there is no Sentient Apostle in Warframe. We see some improvement in the model's responses to the held-out prompts, mainly the fact that it maps all subjects of each question back to the game rather than associating the characters with something else. It does, however, still provide the wrong answers to the questions.
+
+% ===============================================================
+\FloatBarrier
+
+\section{Conclusion}
+We ran five experiments, and in each experiment we altered only one hyperparameter while keeping the rest equal to that of Experiment 1. The goal of each experiment was to investigate how we could address overfitting, which the model experienced. Out of all the experiments, we achieved the best training results on Experiment 5, which had the highest validation accuracy, 0.717, a 26.9\% improvement over the 0.565 from our initial evaluation on the validation set. While Experiment 2 had the best post-training validation accuracy of 0.739. When performing human evaluation before and after training, we see an improvement in the model's ability to produce responses that pertain to the context of the game; it is able to associate the subjects of the question with actual Warframe characters when it was not initially able to. This tells us that our model was able to capture some knowledge during training, though its poor performance during human evaluation and the dynamics of our training and validation accuracy curves allude to it memorizing what it saw during training rather than deeply learning the underlying lore of the game.
+
+
+\begin{ack}
+Claude Opus 5.5 (Anthropic) was used to generate the question--answer dataset and the MCQ validation set, as described in the Methods, and was consulted as a peer for discussion and debugging during the project and for LaTeX formatting of this report.
+\end{ack}
+
+
+\begin{thebibliography}{99}
+\small\setlength{\itemsep}{1pt}\setlength{\parskip}{0pt}
+\bibitem{hu2021lora}
+E.~J. Hu, Y.~Shen, P.~Wallis, Z.~Allen-Zhu, Y.~Li, S.~Wang, L.~Wang and W.~Chen.
+LoRA: Low-rank adaptation of large language models. \emph{arXiv:2106.09685}, 2021.
+
+\bibitem{dettmers2023qlora}
+T.~Dettmers, A.~Pagnoni, A.~Holtzman and L.~Zettlemoyer.
+QLoRA: Efficient finetuning of quantized LLMs. \emph{arXiv:2305.14314}, 2023.
+
+\bibitem{jiang2023mistral}
+A.~Q. Jiang et al. Mistral 7B. \emph{arXiv:2310.06825}, 2023.
+
+\bibitem{peft}
+Hugging Face. PEFT: Parameter-efficient fine-tuning of billion-scale models on
+low-resource hardware. \url{https://huggingface.co/blog/peft}.
+
+\bibitem{peftquant}
+Hugging Face. Quantization. PEFT documentation.
+\url{https://huggingface.co/docs/peft/en/developer_guides/quantization}.
+
+\bibitem{chadha_lora}
+A.~Chadha. Understanding Low-Rank Adaptation (LoRA): A revolution in fine-tuning
+large language models. Hugging Face blog.
+\url{https://huggingface.co/blog/Neural-Hacker/lora}.
+
+\bibitem{hfchat}
+Hugging Face. Chat templates. Transformers documentation.
+\url{https://huggingface.co/docs/transformers/en/chat_templating?template=Mistral}.
+
+\bibitem{ptdata}
+PyTorch. Datasets \& DataLoaders. PyTorch Tutorials.
+\url{https://docs.pytorch.org/tutorials/beginner/basics/data_tutorial.html}.
+
+\bibitem{ptpad}
+PyTorch. \texttt{torch.nn.utils.rnn.pad\_sequence}. PyTorch 2.15 documentation.
+\url{https://docs.pytorch.org/docs/2.15/generated/torch.nn.utils.rnn.pad_sequence.html}.
+
+\bibitem{pttrain}
+PyTorch. Training with PyTorch. PyTorch Tutorials.
+\url{https://docs.pytorch.org/tutorials/beginner/introyt/trainingyt.html}.
+
+\bibitem{smol}
+Hugging Face. smol-course, Unit 1.
+\url{https://huggingface.co/learn/smol-course/en/unit1/3a}.
+
+\bibitem{wiki}
+Warframe Wiki. \url{https://wiki.warframe.com}.
+\end{thebibliography}
+
+
+\end{document}
